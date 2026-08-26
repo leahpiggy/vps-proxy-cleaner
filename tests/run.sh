@@ -63,7 +63,9 @@ if grep -Eq 'apt(-get)?[[:space:]]+(purge|autoremove)' vps-proxy-cleaner; then f
 grep -Fq 'files.tar.gz' vps-proxy-cleaner && grep -Fq 'SHA256SUMS' vps-proxy-cleaner && pass "backup checksum contract" || fail "backup checksum contract"
 grep -Fq 'quarantine' vps-proxy-cleaner && pass "quarantine before deletion" || fail "quarantine before deletion"
 grep -Fq 'restore_backup' vps-proxy-cleaner && grep -Fq 'restore_network' vps-proxy-cleaner && pass "service and network restore present" || fail "service and network restore present"
-grep -Fq 'net.ipv4.tcp_congestion_control = bbr' vps-proxy-cleaner && grep -Fq 'net.core.rmem_max = 16777216' vps-proxy-cleaner && pass "conservative network profile" || fail "conservative network profile"
+grep -Fq 'net.ipv4.tcp_congestion_control bbr' vps-proxy-cleaner && grep -Fq 'net.core.rmem_max 16777216' vps-proxy-cleaner && pass "conservative network profile" || fail "conservative network profile"
+grep -Fq 'systemd-detect-virt --container' vps-proxy-cleaner && pass "restricted container detection" || fail "restricted container detection"
+if grep -Fq 'sysctl --system' vps-proxy-cleaner; then fail "must not reapply unrelated sysctl files"; else pass "no global sysctl replay"; fi
 grep -Fq 'flock -n' vps-proxy-cleaner && pass "single-writer lock" || fail "single-writer lock"
 grep -Fq 'rm -rf --one-file-system "$backup"' vps-proxy-cleaner && pass "bounded permanent deletion" || fail "bounded permanent deletion"
 

@@ -4,7 +4,7 @@ set -Eeuo pipefail
 umask 077
 
 readonly APP_NAME="VPS Proxy Cleaner"
-readonly APP_VERSION="0.1.0-beta.2"
+readonly APP_VERSION="0.1.0-beta.3"
 readonly APP_DIR="${VPC_APP_DIR:-/opt/vps-proxy-cleaner}"
 readonly DATA_DIR="${VPC_DATA_DIR:-/var/lib/vps-proxy-cleaner}"
 readonly BACKUP_ROOT="${VPC_BACKUP_ROOT:-/root/vps-proxy-cleaner-backups}"
@@ -184,26 +184,42 @@ apply_cleanup() {
   ok "旧代理已停止并隔离。没有重置防火墙，也没有删除软件包。"
 }
 
+is_restricted_container() {
+  command -v systemd-detect-virt >/dev/null 2>&1 || return 1
+  systemd-detect-virt --container >/dev/null 2>&1
+}
+try_sysctl() {
+  local key=$1 value=$2 file=$3
+  if sysctl -w "$key=$value" >/dev/null 2>&1; then printf '%s = %s\n' "$key" "$value" >>"$file"; return 0; fi
+  warn "宿主机不允许修改 $key，已跳过。"; return 1
+}
 apply_network_optimization() {
-  local backup=$1 mem_kb free_kb swap_created=0 bbr_ok=0
+  local backup=$1 mem_kb free_kb swap_created=0 bbr_ok=0 applied=0 tmp
   safe_backup_path "$backup" || die "备份路径无效。"
+  if is_restricted_container; then
+    warn "检测到 LXC/LXD/OpenVZ 等受限容器；内核拥塞控制和 net.core 缓冲由宿主机管理，已安全跳过网络 sysctl 与 Swap 修改。"
+    printf 'SWAP_CREATED=0\nNETWORK_OPT_APPLIED=0\n' >"$backup/network/state.env"; chmod 600 "$backup/network/state.env"
+    return 0
+  fi
   modprobe tcp_bbr >/dev/null 2>&1 || true
   if sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then bbr_ok=1; fi
-  {
-    printf '# Managed by VPS Proxy Cleaner. Conservative and reversible.\n'
-    ((bbr_ok)) && printf 'net.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n'
-    printf 'net.core.rmem_max = 16777216\nnet.core.wmem_max = 16777216\n'
-  } >"$OPT_FILE"
-  chmod 644 "$OPT_FILE"; sysctl --system >/dev/null
+  tmp=$(mktemp); cleanup_files+=("$tmp"); printf '# Managed by VPS Proxy Cleaner. Conservative and reversible.\n' >"$tmp"
+  if ((bbr_ok)); then
+    if try_sysctl net.core.default_qdisc fq "$tmp"; then applied=1; fi
+    if try_sysctl net.ipv4.tcp_congestion_control bbr "$tmp"; then applied=1; fi
+  fi
+  if try_sysctl net.core.rmem_max 16777216 "$tmp"; then applied=1; fi
+  if try_sysctl net.core.wmem_max 16777216 "$tmp"; then applied=1; fi
+  if ((applied)); then install -o root -g root -m 644 "$tmp" "$OPT_FILE"; fi
   mem_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo); free_kb=$(df -Pk / | awk 'NR==2{print $4}')
   if ((mem_kb < 1500000)) && ! swapon --show=NAME --noheadings | grep -q . && ((free_kb > 900000)) && [[ ! -e $SWAP_FILE ]]; then
     fallocate -l 512M "$SWAP_FILE" || dd if=/dev/zero of="$SWAP_FILE" bs=1M count=512 status=none
-    chmod 600 "$SWAP_FILE"; mkswap "$SWAP_FILE" >/dev/null; swap_created=1
+    chmod 600 "$SWAP_FILE"; mkswap "$SWAP_FILE" >/dev/null; swap_created=1; applied=1
     swapon "$SWAP_FILE"
     grep -qF "$FSTAB_MARK" /etc/fstab || printf '%s none swap sw 0 0 %s\n' "$SWAP_FILE" "$FSTAB_MARK" >>/etc/fstab
   fi
-  printf 'SWAP_CREATED=%s\nNETWORK_OPT_APPLIED=1\n' "$swap_created" >"$backup/network/state.env"; chmod 600 "$backup/network/state.env"
-  ok "网络优化已应用。BBR：$([[ $bbr_ok == 1 ]] && echo 可用 || echo 内核不支持，已保留原拥塞控制)；QUIC 缓冲：16 MiB。"
+  printf 'SWAP_CREATED=%s\nNETWORK_OPT_APPLIED=%s\n' "$swap_created" "$applied" >"$backup/network/state.env"; chmod 600 "$backup/network/state.env"
+  if ((applied)); then ok "网络优化已应用；所有不受内核支持的项目均已单独跳过。"; else warn "当前环境没有可安全应用的网络优化项目。"; fi
 }
 
 validate_archive() {
@@ -217,9 +233,8 @@ restore_network() {
   local backup=$1 swap_created=0
   # shellcheck disable=SC1090,SC1091
   source "$backup/network/state.env"
-  [[ ${NETWORK_OPT_APPLIED:-0} == 1 ]] || return 0
   if [[ -e $backup/network/opt-file.absent ]]; then rm -f "$OPT_FILE"; else cp -a "$backup/network/opt-file.before" "$OPT_FILE"; fi
-  sysctl --system >/dev/null || true
+  [[ ${NETWORK_OPT_APPLIED:-0} == 1 ]] || { ok "已恢复优化配置文件状态；该备份没有成功应用内核参数。"; return 0; }
   if [[ -s $backup/network/qdisc.before ]]; then sysctl -w "net.core.default_qdisc=$(<"$backup/network/qdisc.before")" >/dev/null || true; fi
   if [[ -s $backup/network/tcp_cc.before ]]; then sysctl -w "net.ipv4.tcp_congestion_control=$(<"$backup/network/tcp_cc.before")" >/dev/null || true; fi
   if [[ -s $backup/network/rmem.before ]]; then sysctl -w "net.core.rmem_max=$(<"$backup/network/rmem.before")" >/dev/null || true; fi

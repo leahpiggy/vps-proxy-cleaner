@@ -7,7 +7,7 @@
 
 它**不部署新节点**。清理完成后可再运行独立的 [hy2-isp-manager](https://github.com/l62626266-maker/hy2-isp-manager)。
 
-> 当前版本：`v0.1.0-beta.2`。Beta 必须先在可重装或有快照的测试 VPS 上使用。
+> 当前版本：`v0.1.0-beta.3`。Beta 必须先在可重装或有快照的测试 VPS 上使用。
 
 ## 核心原则
 
@@ -30,7 +30,7 @@
 固定 Beta 版本：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/l62626266-maker/vps-proxy-cleaner/v0.1.0-beta.2/install.sh -o /tmp/vpc-install.sh
+curl -fsSL https://raw.githubusercontent.com/l62626266-maker/vps-proxy-cleaner/v0.1.0-beta.3/install.sh -o /tmp/vpc-install.sh
 bash -n /tmp/vpc-install.sh
 sudo bash /tmp/vpc-install.sh
 ```
@@ -173,6 +173,8 @@ TCP/UDP/QUIC 最大收发缓冲 16 MiB
 ```
 
 不安装魔改内核，不修改 SSH 端口，不写入激进 TCP 参数。每次优化前都会创建备份；恢复对应备份可恢复原运行参数和原优化文件。
+
+LXC、LXD、OpenVZ 等受限容器通常不能修改宿主机的 BBR、`net.core` 缓冲区或真实 Swap。脚本会自动识别并安全跳过，不再执行全局 `sysctl --system`，也不会把宿主机限制误报为 root 权限问题。
 
 ## 永久删除备份
 
