@@ -4,7 +4,7 @@ set -Eeuo pipefail
 umask 077
 
 readonly APP_NAME="VPS Proxy Cleaner"
-readonly APP_VERSION="0.1.0-beta.1"
+readonly APP_VERSION="0.1.0-beta.2"
 readonly APP_DIR="${VPC_APP_DIR:-/opt/vps-proxy-cleaner}"
 readonly DATA_DIR="${VPC_DATA_DIR:-/var/lib/vps-proxy-cleaner}"
 readonly BACKUP_ROOT="${VPC_BACKUP_ROOT:-/root/vps-proxy-cleaner-backups}"
@@ -62,7 +62,7 @@ known_proxy_text() { grep -Eiq '(^|[^a-z])(sing-box|xray|v2ray|hysteria|hy2|troj
 SERVICES=(); PATHS=(); DOCKER_ROWS=()
 collect_services() {
   SERVICES=(); local unit
-  while read -r unit _; do [[ -n $unit ]] && known_service "$unit" && SERVICES+=("$unit"); done < <(systemctl list-unit-files --type=service --no-legend --no-pager 2>/dev/null || true)
+  while read -r unit _; do if [[ -n $unit ]] && known_service "$unit"; then SERVICES+=("$unit"); fi; done < <(systemctl list-unit-files --type=service --no-legend --no-pager 2>/dev/null || true)
 }
 add_path() { local p=$1 seen; [[ -e $p || -L $p ]] || return 0; for seen in "${PATHS[@]:-}"; do [[ $seen == "$p" ]] && return 0; done; PATHS+=("$p"); }
 collect_paths() {
@@ -80,13 +80,13 @@ collect_paths() {
   for p in /root/hy2-*-node.txt /root/hy2-*-nodes.txt; do add_path "$p"; done
   for unit in "${SERVICES[@]:-}"; do
     fragment=$(systemctl show -p FragmentPath --value "$unit" 2>/dev/null || true)
-    [[ $fragment == /etc/systemd/system/* ]] && add_path "$fragment"
+    if [[ $fragment == /etc/systemd/system/* ]]; then add_path "$fragment"; fi
   done
 }
 collect_docker() {
   DOCKER_ROWS=(); command -v docker >/dev/null 2>&1 || return 0
   local row
-  while IFS= read -r row; do [[ -n $row ]] && known_proxy_text "$row" && DOCKER_ROWS+=("$row"); done < <(docker ps -a --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.State}}' 2>/dev/null || true)
+  while IFS= read -r row; do if [[ -n $row ]] && known_proxy_text "$row"; then DOCKER_ROWS+=("$row"); fi; done < <(docker ps -a --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.State}}' 2>/dev/null || true)
 }
 collect_all() { collect_services; collect_paths; collect_docker; }
 
@@ -141,10 +141,10 @@ create_backup() {
   crontab -l >"$backup/root-crontab.before" 2>/dev/null || true
   network_snapshot "$backup"
   tar_list=$(mktemp); cleanup_files+=("$tar_list"); : >"$tar_list"
-  for item in "${PATHS[@]:-}"; do [[ -e $item || -L $item ]] && printf '%s\n' "${item#/}" >>"$tar_list"; done
+  for item in "${PATHS[@]:-}"; do if [[ -e $item || -L $item ]]; then printf '%s\n' "${item#/}" >>"$tar_list"; fi; done
   for unit in "${SERVICES[@]:-}"; do
     fragment=$(systemctl show -p FragmentPath --value "$unit" 2>/dev/null || true)
-    [[ -e $fragment ]] && printf '%s\n' "${fragment#/}" >>"$tar_list"
+    if [[ -e $fragment ]]; then printf '%s\n' "${fragment#/}" >>"$tar_list"; fi
   done
   sort -u "$tar_list" -o "$tar_list"
   if [[ -s $tar_list ]]; then (cd / && tar -czf "$backup/files.tar.gz" -T "$tar_list"); else tar -czf "$backup/files.tar.gz" --files-from /dev/null; fi
@@ -239,7 +239,7 @@ restore_backup() {
   staging="$backup/restore-staging"; rm -rf "$staging"; mkdir -p "$staging"; tar -xzf "$backup/files.tar.gz" -C "$staging"
   while IFS= read -r path; do
     [[ -n $path ]] || continue; source="$backup/quarantine/${path#/}"; [[ -e $source || -L $source ]] || source="$staging/${path#/}"
-    [[ -e $source || -L $source ]] && [[ -e $path || -L $path ]] && { warn "恢复目标已存在：$path"; conflicts=1; }
+    if [[ -e $source || -L $source ]] && [[ -e $path || -L $path ]]; then warn "恢复目标已存在：$path"; conflicts=1; fi
   done <"$backup/paths.list"
   ((conflicts == 0)) || die "请先处理上述新旧配置冲突，脚本不会覆盖新部署。"
   confirm "确认恢复备份 $backup？这会重新启用清理前正在运行的旧代理服务。" || return

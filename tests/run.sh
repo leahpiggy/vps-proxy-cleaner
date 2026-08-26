@@ -24,6 +24,17 @@ done
 for unit in ssh.service cron.service docker.service nginx.service qemu-guest-agent.service; do
   if known_service "$unit"; then fail "preserve $unit"; else pass "preserve $unit"; fi
 done
+mockbin=$(mktemp -d)
+cat >"$mockbin/systemctl" <<'MOCK'
+#!/usr/bin/env bash
+if [[ $1 == list-unit-files ]]; then
+  printf 'ssh.service enabled\nsing-box.service enabled\ncron.service enabled\nhysteria-server.service disabled\n'
+else
+  exit 0
+fi
+MOCK
+chmod +x "$mockbin/systemctl"; old_path=$PATH; PATH="$mockbin:$PATH"; collect_services; PATH=$old_path
+[[ ${SERVICES[*]} == 'sing-box.service hysteria-server.service' ]] && pass "scan skips normal units without early exit" || fail "scan skips normal units without early exit"
 known_proxy_text 'proxy|old-hysteria|image' && pass "recognize proxy Docker text" || fail "recognize proxy Docker text"
 if known_proxy_text 'postgres|database|image'; then fail "preserve unrelated Docker text"; else pass "preserve unrelated Docker text"; fi
 
