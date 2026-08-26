@@ -1,0 +1,336 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2034,SC2009
+set -Eeuo pipefail
+umask 077
+
+readonly APP_NAME="VPS Proxy Cleaner"
+readonly APP_VERSION="0.1.0-beta.1"
+readonly APP_DIR="${VPC_APP_DIR:-/opt/vps-proxy-cleaner}"
+readonly DATA_DIR="${VPC_DATA_DIR:-/var/lib/vps-proxy-cleaner}"
+readonly BACKUP_ROOT="${VPC_BACKUP_ROOT:-/root/vps-proxy-cleaner-backups}"
+readonly LATEST_FILE="$DATA_DIR/latest-backup"
+readonly OPT_FILE="${VPC_OPT_FILE:-/etc/sysctl.d/99-vps-proxy-cleaner.conf}"
+readonly SWAP_FILE="${VPC_SWAP_FILE:-/swapfile-vpc}"
+readonly FSTAB_MARK="# vps-proxy-cleaner swap"
+readonly LOCK_FILE="${VPC_LOCK_FILE:-/run/lock/vps-proxy-cleaner.lock}"
+
+C_RESET='\033[0m'; C_BLUE='\033[1;34m'; C_GREEN='\033[1;32m'; C_YELLOW='\033[1;33m'; C_RED='\033[1;31m'
+log() { printf "${C_BLUE}[信息]${C_RESET} %s\n" "$*"; }
+ok() { printf "${C_GREEN}[成功]${C_RESET} %s\n" "$*"; }
+warn() { printf "${C_YELLOW}[注意]${C_RESET} %s\n" "$*" >&2; }
+die() { printf "${C_RED}[错误]${C_RESET} %s\n" "$*" >&2; exit 1; }
+
+cleanup_files=()
+cleanup() { local f; for f in "${cleanup_files[@]:-}"; do [[ -z $f ]] || rm -f -- "$f"; done; }
+trap cleanup EXIT
+
+require_root() { [[ ${EUID:-$(id -u)} -eq 0 ]] || die "请使用 root 运行：sudo vps-proxy-cleaner"; }
+require_systemd() { if ! command -v systemctl >/dev/null || [[ ! -d /run/systemd/system ]]; then die "需要正在运行的 systemd。"; fi; }
+is_tty() { [[ -t 0 && -t 1 ]]; }
+has_whiptail() { is_tty && command -v whiptail >/dev/null 2>&1; }
+
+ask() {
+  local title=$1 prompt=$2 default=${3:-} out
+  if has_whiptail; then out=$(whiptail --title "$title" --inputbox "$prompt" 11 76 "$default" 3>&1 1>&2 2>&3) || return 1
+  else read -r -p "$prompt${default:+ [$default]}: " out; [[ -n $out ]] || out=$default; fi
+  printf '%s' "$out"
+}
+confirm() {
+  local prompt=$1 ans
+  if has_whiptail; then whiptail --title "$APP_NAME" --yesno "$prompt" 13 78; return; fi
+  read -r -p "$prompt [y/N]: " ans; [[ $ans =~ ^[Yy]$ ]]
+}
+choose() {
+  local title=$1 prompt=$2; shift 2
+  if has_whiptail; then whiptail --title "$title" --menu "$prompt" 21 82 13 "$@" 3>&1 1>&2 2>&3; return; fi
+  local args=("$@") i choice; printf '\n%s\n' "$prompt" >&2
+  for ((i=0; i<${#args[@]}; i+=2)); do printf '  %s) %s\n' "${args[i]}" "${args[i+1]}" >&2; done
+  read -r -p "请选择: " choice; printf '%s' "$choice"
+}
+
+safe_backup_path() {
+  local real root
+  [[ -d $1 ]] || return 1
+  real=$(readlink -f -- "$1") || return 1; root=$(readlink -f -- "$BACKUP_ROOT") || return 1
+  [[ $real == "$root"/* && $real != "$root" ]]
+}
+known_service() {
+  [[ $1 =~ ^(sing-box|xray|v2ray|hysteria|hysteria-server|hysteria-isp[0-9]*|hy2m-[A-Za-z0-9_-]+|trojan|trojan-go|tuic|kittui-mobile-[A-Za-z0-9_-]+|x-ui|3x-ui|marzban)(@[^/]*)?\.service$ ]]
+}
+known_proxy_text() { grep -Eiq '(^|[^a-z])(sing-box|xray|v2ray|hysteria|hy2|trojan|tuic|kittui|3x-ui|x-ui|marzban)([^a-z]|$)' <<<"$1"; }
+
+SERVICES=(); PATHS=(); DOCKER_ROWS=()
+collect_services() {
+  SERVICES=(); local unit
+  while read -r unit _; do [[ -n $unit ]] && known_service "$unit" && SERVICES+=("$unit"); done < <(systemctl list-unit-files --type=service --no-legend --no-pager 2>/dev/null || true)
+}
+add_path() { local p=$1 seen; [[ -e $p || -L $p ]] || return 0; for seen in "${PATHS[@]:-}"; do [[ $seen == "$p" ]] && return 0; done; PATHS+=("$p"); }
+collect_paths() {
+  PATHS=(); local p unit fragment
+  local static=(
+    /etc/sing-box /etc/s-box /usr/local/etc/sing-box
+    /etc/xray /usr/local/etc/xray /etc/v2ray /usr/local/etc/v2ray
+    /etc/hysteria /etc/hysteria-hy2m /etc/hy2-isp-manager
+    /etc/trojan /etc/tuic /etc/x-ui /etc/3x-ui /etc/marzban
+    /usr/local/x-ui /opt/kittui-mobile /opt/marzban /var/lib/marzban
+    /opt/hy2-isp-manager /root/hy2-export
+  )
+  for p in "${static[@]}"; do add_path "$p"; done
+  shopt -s nullglob
+  for p in /root/hy2-*-node.txt /root/hy2-*-nodes.txt; do add_path "$p"; done
+  for unit in "${SERVICES[@]:-}"; do
+    fragment=$(systemctl show -p FragmentPath --value "$unit" 2>/dev/null || true)
+    [[ $fragment == /etc/systemd/system/* ]] && add_path "$fragment"
+  done
+}
+collect_docker() {
+  DOCKER_ROWS=(); command -v docker >/dev/null 2>&1 || return 0
+  local row
+  while IFS= read -r row; do [[ -n $row ]] && known_proxy_text "$row" && DOCKER_ROWS+=("$row"); done < <(docker ps -a --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.State}}' 2>/dev/null || true)
+}
+collect_all() { collect_services; collect_paths; collect_docker; }
+
+print_scan() {
+  collect_all
+  printf '\n=== 已识别代理服务（将备份后停止/禁用） ===\n'
+  if ((${#SERVICES[@]})); then printf '  %s\n' "${SERVICES[@]}"; else printf '  无\n'; fi
+  printf '\n=== 已识别配置/节点路径（将进入隔离区） ===\n'
+  if ((${#PATHS[@]})); then printf '  %s\n' "${PATHS[@]}"; else printf '  无\n'; fi
+  printf '\n=== 已识别 Docker 代理容器（只停止，不删除） ===\n'
+  if ((${#DOCKER_ROWS[@]})); then printf '  %s\n' "${DOCKER_ROWS[@]}"; else printf '  无\n'; fi
+  printf '\n=== 当前监听端口 ===\n'; ss -lntup 2>/dev/null || true
+  printf '\n=== 可能相关但不会自动处理的进程 ===\n'
+  ps -eo pid,user,args --no-headers 2>/dev/null | grep -Ei 'sing-box|xray|v2ray|hysteria|trojan|tuic|kittui|3x-ui|x-ui|marzban' | grep -vE 'grep|vps-proxy-cleaner' || true
+  printf '\n=== 防火墙状态（只记录，不自动重置或删除） ===\n'
+  if command -v ufw >/dev/null 2>&1; then ufw status verbose 2>/dev/null || true; else printf '  UFW 未安装\n'; fi
+  printf '\n说明：SSH、网络服务、VPS Agent、未知服务和无关 Docker 容器不会被处理。\n'
+}
+
+service_state() {
+  local unit=$1 enabled active
+  enabled=$(systemctl is-enabled "$unit" 2>/dev/null || true); active=$(systemctl is-active "$unit" 2>/dev/null || true)
+  printf '%s\t%s\t%s\n' "$unit" "$enabled" "$active"
+}
+network_snapshot() {
+  local backup=$1
+  mkdir -p "$backup/network"
+  sysctl -n net.ipv4.tcp_congestion_control >"$backup/network/tcp_cc.before" 2>/dev/null || true
+  sysctl -n net.core.default_qdisc >"$backup/network/qdisc.before" 2>/dev/null || true
+  sysctl -n net.core.rmem_max >"$backup/network/rmem.before" 2>/dev/null || true
+  sysctl -n net.core.wmem_max >"$backup/network/wmem.before" 2>/dev/null || true
+  swapon --show --noheadings >"$backup/network/swapon.before" 2>/dev/null || true
+  cp -a /etc/fstab "$backup/network/fstab.before"
+  if [[ -e $OPT_FILE ]]; then cp -a "$OPT_FILE" "$backup/network/opt-file.before"; else : >"$backup/network/opt-file.absent"; fi
+  printf 'SWAP_CREATED=0\nNETWORK_OPT_APPLIED=0\n' >"$backup/network/state.env"; chmod 600 "$backup/network/state.env"
+}
+
+create_backup() {
+  collect_all
+  local stamp backup item unit row fragment tar_list
+  stamp=$(date +%Y%m%d-%H%M%S); backup="$BACKUP_ROOT/$stamp"
+  install -d -o root -g root -m 700 "$BACKUP_ROOT" "$backup" "$backup/quarantine"
+  printf 'VERSION=%q\nCREATED=%q\nCLEANUP_APPLIED=0\nRESTORED=0\n' "$APP_VERSION" "$stamp" >"$backup/metadata.env"
+  : >"$backup/services.tsv"; for unit in "${SERVICES[@]:-}"; do service_state "$unit" >>"$backup/services.tsv"; done
+  : >"$backup/paths.list"; printf '%s\n' "${PATHS[@]:-}" | grep -v '^$' >"$backup/paths.list" || true
+  : >"$backup/docker.tsv"; printf '%s\n' "${DOCKER_ROWS[@]:-}" | grep -v '^$' >"$backup/docker.tsv" || true
+  ss -lntup >"$backup/listeners.before" 2>/dev/null || true
+  systemctl list-units --type=service --all --no-pager >"$backup/services.before" 2>/dev/null || true
+  if command -v ufw >/dev/null 2>&1; then ufw status verbose >"$backup/ufw.before" 2>/dev/null || true; ufw show added >"$backup/ufw-added.before" 2>/dev/null || true; fi
+  if command -v nft >/dev/null 2>&1; then nft list ruleset >"$backup/nft.before" 2>/dev/null || true; fi
+  if command -v iptables-save >/dev/null 2>&1; then iptables-save >"$backup/iptables.before" 2>/dev/null || true; fi
+  crontab -l >"$backup/root-crontab.before" 2>/dev/null || true
+  network_snapshot "$backup"
+  tar_list=$(mktemp); cleanup_files+=("$tar_list"); : >"$tar_list"
+  for item in "${PATHS[@]:-}"; do [[ -e $item || -L $item ]] && printf '%s\n' "${item#/}" >>"$tar_list"; done
+  for unit in "${SERVICES[@]:-}"; do
+    fragment=$(systemctl show -p FragmentPath --value "$unit" 2>/dev/null || true)
+    [[ -e $fragment ]] && printf '%s\n' "${fragment#/}" >>"$tar_list"
+  done
+  sort -u "$tar_list" -o "$tar_list"
+  if [[ -s $tar_list ]]; then (cd / && tar -czf "$backup/files.tar.gz" -T "$tar_list"); else tar -czf "$backup/files.tar.gz" --files-from /dev/null; fi
+  chmod -R go-rwx "$backup"; (cd "$backup" && sha256sum files.tar.gz >SHA256SUMS)
+  install -d -o root -g root -m 700 "$DATA_DIR"; printf '%s\n' "$backup" >"$LATEST_FILE"; chmod 600 "$LATEST_FILE"
+  ok "备份已创建：$backup" >&2; printf '%s' "$backup"
+}
+
+quarantine_path() {
+  local path=$1 backup=$2 target
+  target="$backup/quarantine/${path#/}"
+  [[ -e $path || -L $path ]] || return 0
+  mkdir -p "$(dirname "$target")"; mv -- "$path" "$target"
+}
+
+apply_cleanup() {
+  local backup=$1 unit row id state path failed=0
+  safe_backup_path "$backup" || die "备份路径无效。"
+  collect_all
+  if ! ((${#SERVICES[@]} || ${#PATHS[@]} || ${#DOCKER_ROWS[@]})); then warn "没有识别到可清理的旧代理。"; return 0; fi
+  print_scan
+  confirm "确认停止并禁用以上代理服务、停止已识别代理容器，并把配置移入可恢复隔离区？" || return 1
+  local fragment original_enabled
+  for unit in "${SERVICES[@]:-}"; do
+    original_enabled=$(systemctl is-enabled "$unit" 2>/dev/null || true)
+    systemctl disable --now "$unit" >/dev/null 2>&1 || warn "无法停止/禁用 $unit"
+    fragment=$(systemctl show -p FragmentPath --value "$unit" 2>/dev/null || true)
+    if [[ $fragment != /etc/systemd/system/* && $original_enabled != masked ]]; then systemctl mask "$unit" >/dev/null 2>&1 || warn "无法屏蔽包管理器服务 $unit"; fi
+  done
+  for row in "${DOCKER_ROWS[@]:-}"; do IFS='|' read -r id _ _ state <<<"$row"; if [[ $state == running ]]; then docker stop "$id" >/dev/null 2>&1 || true; fi; done
+  for path in "${PATHS[@]:-}"; do quarantine_path "$path" "$backup" || { warn "隔离失败：$path"; failed=1; }; done
+  systemctl daemon-reload
+  sed -i 's/^CLEANUP_APPLIED=.*/CLEANUP_APPLIED=1/' "$backup/metadata.env"
+  for unit in "${SERVICES[@]:-}"; do if systemctl is-active --quiet "$unit"; then warn "服务仍在运行：$unit"; failed=1; fi; done
+  ss -lntup >"$backup/listeners.after-cleanup" 2>/dev/null || true
+  ((failed == 0)) || die "部分项目清理失败。备份和隔离区已保留，请查看提示。"
+  ok "旧代理已停止并隔离。没有重置防火墙，也没有删除软件包。"
+}
+
+apply_network_optimization() {
+  local backup=$1 mem_kb free_kb swap_created=0 bbr_ok=0
+  safe_backup_path "$backup" || die "备份路径无效。"
+  modprobe tcp_bbr >/dev/null 2>&1 || true
+  if sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then bbr_ok=1; fi
+  {
+    printf '# Managed by VPS Proxy Cleaner. Conservative and reversible.\n'
+    ((bbr_ok)) && printf 'net.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n'
+    printf 'net.core.rmem_max = 16777216\nnet.core.wmem_max = 16777216\n'
+  } >"$OPT_FILE"
+  chmod 644 "$OPT_FILE"; sysctl --system >/dev/null
+  mem_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo); free_kb=$(df -Pk / | awk 'NR==2{print $4}')
+  if ((mem_kb < 1500000)) && ! swapon --show=NAME --noheadings | grep -q . && ((free_kb > 900000)) && [[ ! -e $SWAP_FILE ]]; then
+    fallocate -l 512M "$SWAP_FILE" || dd if=/dev/zero of="$SWAP_FILE" bs=1M count=512 status=none
+    chmod 600 "$SWAP_FILE"; mkswap "$SWAP_FILE" >/dev/null; swap_created=1
+    swapon "$SWAP_FILE"
+    grep -qF "$FSTAB_MARK" /etc/fstab || printf '%s none swap sw 0 0 %s\n' "$SWAP_FILE" "$FSTAB_MARK" >>/etc/fstab
+  fi
+  printf 'SWAP_CREATED=%s\nNETWORK_OPT_APPLIED=1\n' "$swap_created" >"$backup/network/state.env"; chmod 600 "$backup/network/state.env"
+  ok "网络优化已应用。BBR：$([[ $bbr_ok == 1 ]] && echo 可用 || echo 内核不支持，已保留原拥塞控制)；QUIC 缓冲：16 MiB。"
+}
+
+validate_archive() {
+  local archive=$1 entry
+  [[ -r $archive ]] || die "备份归档不存在。"
+  (cd "$(dirname "$archive")" && sha256sum -c SHA256SUMS >/dev/null) || die "备份校验失败。"
+  while IFS= read -r entry; do case $entry in /*|../*|*/../*|*/..) die "备份包含不安全路径。" ;; esac; done < <(tar -tzf "$archive")
+}
+
+restore_network() {
+  local backup=$1 swap_created=0
+  # shellcheck disable=SC1090,SC1091
+  source "$backup/network/state.env"
+  [[ ${NETWORK_OPT_APPLIED:-0} == 1 ]] || return 0
+  if [[ -e $backup/network/opt-file.absent ]]; then rm -f "$OPT_FILE"; else cp -a "$backup/network/opt-file.before" "$OPT_FILE"; fi
+  sysctl --system >/dev/null || true
+  if [[ -s $backup/network/qdisc.before ]]; then sysctl -w "net.core.default_qdisc=$(<"$backup/network/qdisc.before")" >/dev/null || true; fi
+  if [[ -s $backup/network/tcp_cc.before ]]; then sysctl -w "net.ipv4.tcp_congestion_control=$(<"$backup/network/tcp_cc.before")" >/dev/null || true; fi
+  if [[ -s $backup/network/rmem.before ]]; then sysctl -w "net.core.rmem_max=$(<"$backup/network/rmem.before")" >/dev/null || true; fi
+  if [[ -s $backup/network/wmem.before ]]; then sysctl -w "net.core.wmem_max=$(<"$backup/network/wmem.before")" >/dev/null || true; fi
+  swap_created=${SWAP_CREATED:-0}
+  if [[ $swap_created == 1 && -e $SWAP_FILE ]]; then swapoff "$SWAP_FILE" 2>/dev/null || true; rm -f "$SWAP_FILE"; sed -i "\|$FSTAB_MARK|d" /etc/fstab; fi
+  ok "网络参数已恢复到该备份记录的状态。"
+}
+
+restore_backup() {
+  local backup=$1 unit enabled active path source row id _name _image state conflicts=0 staging
+  safe_backup_path "$backup" || die "备份不存在或路径不安全。"
+  validate_archive "$backup/files.tar.gz"
+  # shellcheck disable=SC1090,SC1091
+  source "$backup/metadata.env"
+  [[ ${RESTORED:-0} == 0 ]] || warn "该备份曾执行过恢复，将再次检查并幂等恢复。"
+  staging="$backup/restore-staging"; rm -rf "$staging"; mkdir -p "$staging"; tar -xzf "$backup/files.tar.gz" -C "$staging"
+  while IFS= read -r path; do
+    [[ -n $path ]] || continue; source="$backup/quarantine/${path#/}"; [[ -e $source || -L $source ]] || source="$staging/${path#/}"
+    [[ -e $source || -L $source ]] && [[ -e $path || -L $path ]] && { warn "恢复目标已存在：$path"; conflicts=1; }
+  done <"$backup/paths.list"
+  ((conflicts == 0)) || die "请先处理上述新旧配置冲突，脚本不会覆盖新部署。"
+  confirm "确认恢复备份 $backup？这会重新启用清理前正在运行的旧代理服务。" || return
+  while IFS= read -r path; do
+    [[ -n $path ]] || continue; source="$backup/quarantine/${path#/}"; [[ -e $source || -L $source ]] || source="$staging/${path#/}"
+    if [[ -e $source || -L $source ]]; then mkdir -p "$(dirname "$path")"; mv -- "$source" "$path"; fi
+  done <"$backup/paths.list"
+  systemctl daemon-reload
+  while IFS=$'\t' read -r unit enabled active; do
+    [[ -n $unit ]] || continue
+    if [[ $enabled == masked ]]; then systemctl mask "$unit" >/dev/null 2>&1 || true; else systemctl unmask "$unit" >/dev/null 2>&1 || true; fi
+    case $enabled in enabled|enabled-runtime|linked|linked-runtime|alias) systemctl enable "$unit" >/dev/null 2>&1 || warn "无法重新启用 $unit" ;; esac
+    if [[ $active == active ]]; then systemctl restart "$unit" >/dev/null 2>&1 || true; fi
+  done <"$backup/services.tsv"
+  if command -v docker >/dev/null 2>&1; then
+    while IFS='|' read -r id _name _image state; do if [[ $state == running ]]; then docker start "$id" >/dev/null 2>&1 || true; fi; done <"$backup/docker.tsv"
+  fi
+  restore_network "$backup"
+  sed -i 's/^RESTORED=.*/RESTORED=1/' "$backup/metadata.env"; rm -rf "$staging"
+  ok "恢复完成。请检查服务状态和端口；过期证书或失效上游凭据无法通过文件恢复修复。"
+}
+
+list_backups() {
+  install -d -o root -g root -m 700 "$BACKUP_ROOT"
+  printf '\n历史备份：\n'; find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -printf '  %f\n' | sort -r
+}
+select_backup() {
+  local default id path
+  default=$(cat "$LATEST_FILE" 2>/dev/null || true); default=${default##*/}
+  list_backups >&2; id=$(ask "选择备份" "输入备份时间目录名" "$default") || return
+  path="$BACKUP_ROOT/$id"; safe_backup_path "$path" || die "备份不存在。"; printf '%s' "$path"
+}
+delete_backup() {
+  local backup; backup=$(select_backup) || return
+  warn "永久删除会同时删除隔离的旧节点配置和凭据，之后无法恢复。"
+  confirm "确定永久删除 $backup？" || return
+  rm -rf --one-file-system "$backup"; ok "备份已永久删除。"
+}
+
+run_cleanup_only() { local backup; print_scan; confirm "继续创建备份并进入清理确认？" || return; backup=$(create_backup); apply_cleanup "$backup"; }
+run_optimize_only() { local backup; backup=$(create_backup); confirm "确认应用保守网络优化？原参数将保存在 $backup" || return; apply_network_optimization "$backup"; }
+run_cleanup_optimize() { local backup; print_scan; confirm "继续创建备份，然后清理旧代理并优化网络？" || return; backup=$(create_backup); apply_cleanup "$backup"; apply_network_optimization "$backup"; }
+
+status_report() {
+  printf '%s %s\n' "$APP_NAME" "$APP_VERSION"; printf '最近备份: '; cat "$LATEST_FILE" 2>/dev/null || printf '无\n'
+  printf '\n网络：\n'; sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc net.core.rmem_max net.core.wmem_max 2>/dev/null || true; swapon --show || true
+  printf '\n已识别代理：\n'; collect_all; printf '服务 %d，路径 %d，Docker 容器 %d\n' "${#SERVICES[@]}" "${#PATHS[@]}" "${#DOCKER_ROWS[@]}"
+}
+
+install_self() {
+  install -d -o root -g root -m 755 "$APP_DIR"; install -o root -g root -m 755 "$0" "$APP_DIR/vps-proxy-cleaner"
+  ln -sfn "$APP_DIR/vps-proxy-cleaner" /usr/local/sbin/vps-proxy-cleaner; ln -sfn /usr/local/sbin/vps-proxy-cleaner /usr/local/bin/vps-proxy-cleaner
+  ok "已安装。运行：sudo vps-proxy-cleaner"
+}
+
+main_menu() {
+  local c backup
+  while true; do
+    c=$(choose "$APP_NAME $APP_VERSION" "默认先扫描和备份；不会修改 SSH 或重置防火墙。" 1 "只扫描，不修改" 2 "备份并清理/隔离旧代理" 3 "只做可恢复网络优化" 4 "清理旧代理 + 网络优化" 5 "查看状态" 6 "查看历史备份" 7 "选择备份恢复" 8 "永久删除指定备份" 0 "退出") || return
+    case $c in
+      1) print_scan ;; 2) run_cleanup_only ;; 3) run_optimize_only ;; 4) run_cleanup_optimize ;; 5) status_report ;; 6) list_backups ;; 7) backup=$(select_backup) && restore_backup "$backup" ;; 8) delete_backup ;; 0) return ;; *) warn "无效选择。" ;;
+    esac
+    is_tty && { printf '\n按 Enter 返回菜单……'; read -r; }
+  done
+}
+
+usage() {
+  cat <<EOF
+$APP_NAME $APP_VERSION
+用法：
+  sudo bash vps-proxy-cleaner install-self
+  sudo vps-proxy-cleaner scan
+  sudo vps-proxy-cleaner cleanup
+  sudo vps-proxy-cleaner optimize
+  sudo vps-proxy-cleaner all
+  sudo vps-proxy-cleaner backups
+  sudo vps-proxy-cleaner restore
+  sudo vps-proxy-cleaner status
+  sudo vps-proxy-cleaner menu
+EOF
+}
+
+main() {
+  local cmd=${1:-menu} backup
+  case $cmd in --help|-h|help) usage; return ;; --version|version) printf '%s\n' "$APP_VERSION"; return ;; esac
+  require_root; require_systemd
+  install -d -o root -g root -m 700 "$DATA_DIR" "$BACKUP_ROOT"; touch "$LOCK_FILE"; chmod 600 "$LOCK_FILE"; exec 9>"$LOCK_FILE"; flock -n 9 || die "另一个清理任务正在运行。"
+  case $cmd in
+    install-self) install_self ;; scan) print_scan ;; cleanup) run_cleanup_only ;; optimize) run_optimize_only ;; all) run_cleanup_optimize ;;
+    backups) list_backups ;; restore) backup=$(select_backup) && restore_backup "$backup" ;; status) status_report ;; menu) main_menu ;; *) usage; exit 2 ;;
+  esac
+}
+
+if [[ ${VPC_SOURCE_ONLY:-0} != 1 ]]; then main "$@"; fi

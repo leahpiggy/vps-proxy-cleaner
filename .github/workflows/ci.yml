@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  shell:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
+      - name: Bash syntax
+        run: bash -n vps-proxy-cleaner install.sh tests/*.sh
+      - name: ShellCheck
+        run: shellcheck -x vps-proxy-cleaner install.sh tests/*.sh
+      - name: Contract tests
+        run: bash tests/run.sh
+      - name: Secret-pattern guard
+        run: |
+          if grep -RIE --exclude-dir=.git --exclude=ci.yml '(BEGIN (OPENSSH|RSA|EC) PRIVATE KEY|dns_cloudflare_api_token[[:space:]]*=[[:space:]]*[A-Za-z0-9_-]{20,}|hysteria2://[A-Fa-f0-9]{32,}@)' .; then
+            echo 'Possible committed credential detected.' >&2
+            exit 1
+          fi
