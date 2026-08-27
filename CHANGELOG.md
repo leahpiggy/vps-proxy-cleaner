@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.1
+
+- 新增完全只读的独立 `vps-network-check` 一键网络优化检查器。
+- 检查 BBR/fq、实际网卡队列、16 MiB 缓冲、Swap持久化、sysctl来源、HY2服务/端口和QUIC窗口。
+- 新增固定Tag与SHA256校验的 `install-check.sh`。
+
 ## v0.1.0
 
 - 首个稳定版本。

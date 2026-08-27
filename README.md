@@ -7,7 +7,7 @@
 
 它**不部署新节点**。清理完成后可再运行独立的 [hy2-isp-manager](https://github.com/l62626266-maker/hy2-isp-manager)。
 
-> 当前稳定版本：`v0.1.0`。已在 LXD 与 KVM VPS 验证扫描、备份、隔离、恢复、网络优化恢复及重启持久化；生产环境仍建议保留服务商快照或控制台。
+> 当前稳定版本：`v0.1.1`。已在 LXD 与 KVM VPS 验证扫描、备份、隔离、恢复、网络优化恢复及重启持久化；生产环境仍建议保留服务商快照或控制台。
 
 ## 核心原则
 
@@ -30,7 +30,7 @@
 固定 Beta 版本：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/l62626266-maker/vps-proxy-cleaner/v0.1.0/install.sh -o /tmp/vpc-install.sh
+curl -fsSL https://raw.githubusercontent.com/l62626266-maker/vps-proxy-cleaner/v0.1.1/install.sh -o /tmp/vpc-install.sh
 bash -n /tmp/vpc-install.sh
 sudo bash /tmp/vpc-install.sh
 ```
@@ -49,6 +49,24 @@ sudo bash install.sh
 ```bash
 sudo vps-proxy-cleaner
 ```
+
+## 一键检查网络优化
+
+独立检查器只读取状态，不修改 sysctl、Swap、SSH、UFW、服务或配置：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/l62626266-maker/vps-proxy-cleaner/v0.1.1/install-check.sh -o /tmp/install-check.sh
+bash -n /tmp/install-check.sh
+sudo bash /tmp/install-check.sh
+```
+
+以后直接运行：
+
+```bash
+sudo vps-network-check
+```
+
+检查内容包括 BBR、fq、实际网卡队列、16 MiB 缓冲、Swap 与 fstab、持久化 sysctl 来源、HY2 服务和 UDP 443/8443、Hysteria QUIC 窗口。输出使用 `PASS/WARN/FAIL`；存在 `FAIL` 时退出码为 1。
 
 ## 菜单
 

@@ -8,8 +8,9 @@ pass() { printf '[PASS] %s\n' "$1"; }
 fail() { printf '[FAIL] %s\n' "$1" >&2; failures=$((failures+1)); }
 
 bash -n vps-proxy-cleaner && pass "cleaner syntax" || fail "cleaner syntax"
-bash -n install.sh 2>/dev/null && pass "installer syntax" || fail "installer syntax"
-if grep -q $'\r' vps-proxy-cleaner; then fail "cleaner LF endings"; else pass "cleaner LF endings"; fi
+bash -n vps-network-check && pass "network checker syntax" || fail "network checker syntax"
+bash -n install.sh install-check.sh 2>/dev/null && pass "installer syntax" || fail "installer syntax"
+if grep -q $'\r' vps-proxy-cleaner vps-network-check; then fail "shell scripts LF endings"; else pass "shell scripts LF endings"; fi
 
 export VPC_SOURCE_ONLY=1
 VPC_APP_DIR="$(mktemp -d)/app"; export VPC_APP_DIR
@@ -69,6 +70,9 @@ grep -Fq 'systemd-detect-virt --container' vps-proxy-cleaner && pass "restricted
 if grep -Fq 'sysctl --system' vps-proxy-cleaner; then fail "must not reapply unrelated sysctl files"; else pass "no global sysctl replay"; fi
 grep -Fq 'flock -n' vps-proxy-cleaner && pass "single-writer lock" || fail "single-writer lock"
 grep -Fq 'rm -rf --one-file-system "$backup"' vps-proxy-cleaner && pass "bounded permanent deletion" || fail "bounded permanent deletion"
+grep -Fq 'net.ipv4.tcp_congestion_control' vps-network-check && grep -Fq 'net.core.rmem_max' vps-network-check && grep -Fq 'swapon --show' vps-network-check && pass "network checker core coverage" || fail "network checker core coverage"
+grep -Fq 'systemctl is-active' vps-network-check && grep -Fq 'UDP $port' vps-network-check && pass "network checker HY2 coverage" || fail "network checker HY2 coverage"
+if grep -Eq 'sysctl[[:space:]]+-w|systemctl[[:space:]]+(restart|stop|disable|enable)|ufw[[:space:]]+(allow|delete|reset)|(^|[;&|[:space:]])swap(on|off)[[:space:]]+[^-]' vps-network-check; then fail "network checker must remain read-only"; else pass "network checker is read-only"; fi
 
 if ((failures)); then printf '\n%d test(s) failed.\n' "$failures" >&2; exit 1; fi
 printf '\nAll contract tests passed.\n'
