@@ -4,7 +4,7 @@ set -Eeuo pipefail
 umask 077
 
 readonly APP_NAME="VPS Proxy Cleaner"
-readonly APP_VERSION="0.1.0-beta.3"
+readonly APP_VERSION="0.1.0-beta.4"
 readonly APP_DIR="${VPC_APP_DIR:-/opt/vps-proxy-cleaner}"
 readonly DATA_DIR="${VPC_DATA_DIR:-/var/lib/vps-proxy-cleaner}"
 readonly BACKUP_ROOT="${VPC_BACKUP_ROOT:-/root/vps-proxy-cleaner-backups}"
@@ -251,6 +251,13 @@ restore_backup() {
   # shellcheck disable=SC1090,SC1091
   source "$backup/metadata.env"
   [[ ${RESTORED:-0} == 0 ]] || warn "该备份曾执行过恢复，将再次检查并幂等恢复。"
+  if [[ ${CLEANUP_APPLIED:-0} != 1 ]]; then
+    confirm "该备份只记录了网络优化状态。确认恢复网络参数和优化文件？" || return
+    restore_network "$backup"
+    sed -i 's/^RESTORED=.*/RESTORED=1/' "$backup/metadata.env"
+    ok "网络优化备份恢复完成；代理服务和配置未被移动。"
+    return
+  fi
   staging="$backup/restore-staging"; rm -rf "$staging"; mkdir -p "$staging"; tar -xzf "$backup/files.tar.gz" -C "$staging"
   while IFS= read -r path; do
     [[ -n $path ]] || continue; source="$backup/quarantine/${path#/}"; [[ -e $source || -L $source ]] || source="$staging/${path#/}"

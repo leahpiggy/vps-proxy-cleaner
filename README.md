@@ -7,7 +7,7 @@
 
 它**不部署新节点**。清理完成后可再运行独立的 [hy2-isp-manager](https://github.com/l62626266-maker/hy2-isp-manager)。
 
-> 当前版本：`v0.1.0-beta.3`。Beta 必须先在可重装或有快照的测试 VPS 上使用。
+> 当前版本：`v0.1.0-beta.4`。Beta 必须先在可重装或有快照的测试 VPS 上使用。
 
 ## 核心原则
 
@@ -30,7 +30,7 @@
 固定 Beta 版本：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/l62626266-maker/vps-proxy-cleaner/v0.1.0-beta.3/install.sh -o /tmp/vpc-install.sh
+curl -fsSL https://raw.githubusercontent.com/l62626266-maker/vps-proxy-cleaner/v0.1.0-beta.4/install.sh -o /tmp/vpc-install.sh
 bash -n /tmp/vpc-install.sh
 sudo bash /tmp/vpc-install.sh
 ```

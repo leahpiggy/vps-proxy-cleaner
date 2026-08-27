@@ -2,9 +2,9 @@
 set -Eeuo pipefail
 umask 077
 
-readonly VERSION="v0.1.0-beta.3"
+readonly VERSION="v0.1.0-beta.4"
 readonly REPO="l62626266-maker/vps-proxy-cleaner"
-readonly CLEANER_SHA256="fc809e102c83f86a682483f0c7ae9b0b6b4de9761d6fa4726bdaed46c1a83dc3"
+readonly CLEANER_SHA256="58c790af4b64e5fcd0499b5c73eb65dff0cf3f57e4d67f22421ab38211154554"
 
 die() { printf '错误：%s\n' "$*" >&2; exit 1; }
 [[ ${EUID:-$(id -u)} -eq 0 ]] || die "请使用 root 运行。"
