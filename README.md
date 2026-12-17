@@ -5,7 +5,7 @@
 1. 扫描、备份、停止并隔离旧代理节点和服务；
 2. 应用可以恢复的保守网络优化。
 
-它**不部署新节点**。清理完成后可再运行独立的 [hy2-isp-manager](https://github.com/l62626266-maker/hy2-isp-manager)。
+它**不部署新节点**。清理完成后可再运行独立的 [hy2-isp-manager](https://github.com/leahpiggy/hy2-isp-manager)。
 
 > 当前稳定版本：`v0.1.1`。已在 LXD 与 KVM VPS 验证扫描、备份、隔离、恢复、网络优化恢复及重启持久化；生产环境仍建议保留服务商快照或控制台。
 
@@ -30,7 +30,7 @@
 固定 Beta 版本：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/l62626266-maker/vps-proxy-cleaner/v0.1.1/install.sh -o /tmp/vpc-install.sh
+curl -fsSL https://raw.githubusercontent.com/leahpiggy/vps-proxy-cleaner/v0.1.1/install.sh -o /tmp/vpc-install.sh
 bash -n /tmp/vpc-install.sh
 sudo bash /tmp/vpc-install.sh
 ```
@@ -38,7 +38,7 @@ sudo bash /tmp/vpc-install.sh
 也可以先克隆并审查：
 
 ```bash
-git clone https://github.com/l62626266-maker/vps-proxy-cleaner.git
+git clone https://github.com/leahpiggy/vps-proxy-cleaner.git
 cd vps-proxy-cleaner
 bash -n install.sh vps-proxy-cleaner
 sudo bash install.sh
@@ -55,7 +55,7 @@ sudo vps-proxy-cleaner
 独立检查器只读取状态，不修改 sysctl、Swap、SSH、UFW、服务或配置：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/l62626266-maker/vps-proxy-cleaner/v0.1.1/install-check.sh -o /tmp/install-check.sh
+curl -fsSL https://raw.githubusercontent.com/leahpiggy/vps-proxy-cleaner/v0.1.1/install-check.sh -o /tmp/install-check.sh
 bash -n /tmp/install-check.sh
 sudo bash /tmp/install-check.sh
 ```
